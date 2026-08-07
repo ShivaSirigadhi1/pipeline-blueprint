@@ -45,7 +45,7 @@ jobs:
       canary_healthy: ${{ steps.canary-check.outputs.healthy }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install ArgoCD CLI
         run: |
