@@ -152,7 +152,7 @@ jobs:
           exit 1
 
       - name: Notify Slack - Success
-        uses: slackapi/slack-github-action@v1
+        uses: slackapi/slack-github-action@v4
         with:
           payload: |
             {
