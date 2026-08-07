@@ -102,7 +102,7 @@ jobs:
 
       - name: Notify Slack - Success
         if: success()
-        uses: slackapi/slack-github-action@v1
+        uses: slackapi/slack-github-action@v4
         with:
           payload: |
             {
@@ -136,7 +136,7 @@ jobs:
 
       - name: Notify Slack - Failure
         if: failure()
-        uses: slackapi/slack-github-action@v1
+        uses: slackapi/slack-github-action@v4
         with:
           payload: |
             {
