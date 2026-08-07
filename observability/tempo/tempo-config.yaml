@@ -1,0 +1,50 @@
+server:
+  http_listen_port: 3200
+  grpc_listen_port: 9095
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+        http:
+          endpoint: 0.0.0.0:4318
+
+ingester:
+  max_block_duration: 30m
+  lifecycler:
+    ring:
+      kvstore:
+        store: inmemory
+      replication_factor: 1
+
+compactor:
+  compaction:
+    block_retention: 48h
+
+storage:
+  trace:
+    backend: local
+    local:
+      path: /data/tempo/traces
+    wal:
+      path: /data/tempo/wal
+    pool:
+      max_workers: 100
+      queue_depth: 10000
+
+search_enabled: true
+metrics_generator_enabled: true
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+    collection_interval: 15s
+  storage:
+    path: /data/tempo/generator
+    remote_write:
+      - url: http://prometheus.monitoring.svc:9090/api/v1/write
+
+overrides:
+  max_search_duration: 30s

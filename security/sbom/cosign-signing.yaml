@@ -1,0 +1,89 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cosign-sign
+  namespace: security
+spec:
+  schedule: "0 5 * * *"  # Daily at 5 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: cosign-signer
+          containers:
+            - name: cosign
+              image: gcr.io/projectsigstore/cosign:latest
+              env:
+                - name: COSIGN_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: cosign-key
+                      key: password
+                - name: COSIGN_PRIVATE_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: cosign-key
+                      key: private-key
+              args:
+                - sign
+                - --key
+                - /tmp/cosign.key
+                - ghcr.io/your-org/blueprint-app:latest
+                - --recursive
+              volumeMounts:
+                - name: key
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          restartPolicy: Never
+          volumes:
+            - name: key
+              secret:
+                secretName: cosign-key
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cosign-verify
+  namespace: security
+spec:
+  schedule: "0 6 * * *"  # Daily at 6 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: cosign-signer
+          containers:
+            - name: cosign
+              image: gcr.io/projectsigstore/cosign:latest
+              args:
+                - verify
+                - --key
+                - /tmp/cosign.pub
+                - ghcr.io/your-org/blueprint-app:latest
+              volumeMounts:
+                - name: pubkey
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          restartPolicy: Never
+          volumes:
+            - name: pubkey
+              secret:
+                secretName: cosign-pubkey
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cosign-signer
+  namespace: security

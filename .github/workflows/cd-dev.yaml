@@ -1,0 +1,134 @@
+# =============================================================================
+# CD - Dev Environment — auto-deploy on CI success
+# =============================================================================
+name: CD - Dev Environment
+
+on:
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    types: [completed]
+    branches: [main]
+
+env:
+  IMAGE_REGISTRY: ghcr.io/${{ github.repository_owner }}
+  IMAGE_NAME: blueprint-app
+  ARGOCD_SERVER: argocd.example.com
+  ARGOCD_PROJECT: blueprint
+  DEV_URL: https://dev.blueprint.example.com
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+jobs:
+  deploy-dev:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ArgoCD CLI
+        run: |
+          curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+          chmod +x argocd
+          sudo mv argocd /usr/local/bin/argocd
+
+      - name: Get commit SHA
+        id: commit
+        run: |
+          SHA="${{ github.event.workflow_run.head_sha }}"
+          SHORT_SHA=$(echo "${SHA}" | cut -c1-7)
+          echo "sha=${SHA}" >> $GITHUB_OUTPUT
+          echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
+
+      - name: Update image tag via ArgoCD
+        run: |
+          argocd app set blueprint-app-dev \
+            --parameter image.tag=sha-${{ steps.commit.outputs.short_sha }} \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure
+          argocd app sync blueprint-app-dev \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure \
+            --timeout 300
+
+      - name: Wait for rollout
+        run: |
+          kubectl wait --for=condition=available deployment/blueprint-app \
+            -n blueprint-dev --timeout=300s
+
+      - name: Run smoke tests
+        run: |
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.DEV_URL }}/healthz" || echo "000")
+            if [[ "$STATUS" == "200" ]]; then
+              echo "Health check passed"
+              break
+            fi
+            echo "Waiting for service... attempt ${i}/12"
+            sleep 10
+          done
+          if [[ "$STATUS" != "200" ]]; then
+            echo "Health check failed after 2 minutes"
+            exit 1
+          fi
+
+      - name: Notify Slack - Success
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Dev Deployment Successful"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Commit:*\n`${{ steps.commit.outputs.short_sha }}`" },
+                    { "type": "mrkdwn", "text": "*Environment:*\nDev" },
+                    { "type": "mrkdwn", "text": "*Deployer:*\n<@${{ github.actor }}>" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Dev Deployment Failed"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Commit:*\n`${{ steps.commit.outputs.short_sha }}`" },
+                    { "type": "mrkdwn", "text": "*Environment:*\nDev" },
+                    { "type": "mrkdwn", "text": "*Error:*\nDeployment failed" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

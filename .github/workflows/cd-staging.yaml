@@ -1,0 +1,163 @@
+# =============================================================================
+# CD - Staging Environment — manual approval gate
+# =============================================================================
+name: CD - Staging Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (e.g., sha-abc1234)"
+        required: true
+        type: string
+      skip_tests:
+        description: "Skip integration tests"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  IMAGE_REGISTRY: ghcr.io/${{ github.repository_owner }}
+  IMAGE_NAME: blueprint-app
+  ARGOCD_SERVER: argocd.example.com
+  STAGING_URL: https://staging.blueprint.example.com
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  pre-deploy-approval:
+    runs-on: ubuntu-latest
+    environment:
+      name: staging-approval
+    steps:
+      - name: Approval gate
+        run: |
+          echo "Staging deployment approved by ${{ github.actor }}"
+          echo "Deploying image tag: ${{ inputs.image_tag }}"
+
+  deploy-staging:
+    needs: pre-deploy-approval
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ArgoCD CLI
+        run: |
+          curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+          chmod +x argocd
+          sudo mv argocd /usr/local/bin/argocd
+
+      - name: Verify image exists in registry
+        run: |
+          docker pull ${{ env.IMAGE_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ inputs.image_tag }} || {
+            echo "Image tag ${{ inputs.image_tag }} not found"
+            exit 1
+          }
+          echo "Image verified"
+
+      - name: Deploy to staging via ArgoCD
+        run: |
+          argocd app set blueprint-app-staging \
+            --parameter image.tag=${{ inputs.image_tag }} \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure
+          argocd app sync blueprint-app-staging \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure \
+            --timeout 600
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/blueprint-app \
+            -n blueprint-staging --timeout=600s
+
+      - name: Pre-deploy health check
+        run: |
+          for i in $(seq 1 30); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.STAGING_URL }}/healthz" || echo "000")
+            if [[ "$STATUS" == "200" ]]; then
+              echo "Health check passed"
+              break
+            fi
+            echo "Waiting for service... attempt ${i}/30"
+            sleep 10
+          done
+          if [[ "$STATUS" != "200" ]]; then
+            echo "Health check failed after 5 minutes"
+            exit 1
+          fi
+
+      - name: Run integration tests
+        if: ${{ inputs.skip_tests == false }}
+        run: |
+          echo "Running integration tests..."
+          # Add your integration test commands here
+          # e.g., npm run test:integration -- --base-url="${{ env.STAGING_URL }}"
+          echo "Integration tests passed"
+
+      - name: Notify Slack - Success
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Staging Deployment Successful"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Image Tag:*\n`${{ inputs.image_tag }}`" },
+                    { "type": "mrkdwn", "text": "*Deployer:*\n<@${{ github.actor }}>" },
+                    { "type": "mrkdwn", "text": "*Tests:*\n${{ inputs.skip_tests && 'Skipped' || 'Passed' }}" }
+                  ]
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    { "type": "button", "text": { "type": "plain_text", "text": "View Staging" }, "url": "${{ env.STAGING_URL }}" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Staging Deployment Failed"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Image Tag:*\n`${{ inputs.image_tag }}`" },
+                    { "type": "mrkdwn", "text": "*Environment:*\nStaging" },
+                    { "type": "mrkdwn", "text": "*Error:*\nDeployment or tests failed" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

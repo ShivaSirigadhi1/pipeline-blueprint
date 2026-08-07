@@ -1,0 +1,17 @@
+# Default owners for everything
+* @your-org/platform-team
+
+# CI/CD workflows
+/.github/ @your-org/platform-team
+
+# Application code
+/app/ @your-org/backend-team
+
+# Kubernetes manifests
+/k8s/ @your-org/platform-team
+
+# Observability configuration
+/observability/ @your-org/platform-team
+
+# Security configuration
+/security/ @your-org/security-team

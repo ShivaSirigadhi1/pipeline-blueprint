@@ -1,0 +1,38 @@
+# Gitleaks configuration for secrets scanning
+
+title = "Pipeline Blueprint Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist for known safe strings"
+paths = [
+    ".gitignore",
+    "LICENSE",
+    "*.md",
+]
+
+[[rules]]
+id = "generic-api-key"
+description = "Generic API Key"
+regex = '''(?i)(?:api[_-]?key|apikey|api[_-]?secret|api[_-]?token)[\s:=]+['"][a-zA-Z0-9_\-]{16,}['"]'''
+tags = ["key", "API"]
+
+[[rules]]
+id = "private-key"
+description = "Private Key"
+regex = '''-----BEGIN\s?(RSA|DSA|EC|OPENSSH|PGP|PRIVATE)\s?KEY-----'''
+tags = ["key", "private"]
+
+[[rules]]
+id = "password-in-env"
+description = "Password in environment file"
+regex = '''(?i)(?:password|passwd|pwd)[\s:=]+['"][^'"]{8,}['"]'''
+tags = ["credentials"]
+
+[[rules]]
+id = "jwt-token"
+description = "JWT Token"
+regex = '''eyJ[a-zA-Z0-9\-_]{10,}\.eyJ[a-zA-Z0-9\-_]{10,}\.[a-zA-Z0-9\-_]{10,}'''
+tags = ["token", "JWT"]

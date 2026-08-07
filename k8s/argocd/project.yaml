@@ -1,0 +1,44 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: blueprint
+  namespace: argocd
+spec:
+  description: "Pipeline Blueprint Project"
+  sourceRepos:
+    - "https://github.com/your-org/blueprint-app"
+    - "https://github.com/your-org/gitops-config"
+  destinations:
+    - namespace: blueprint-dev
+      server: https://kubernetes.default.svc
+    - namespace: blueprint-staging
+      server: https://kubernetes.default.svc
+    - namespace: blueprint-production
+      server: https://kubernetes.default.svc
+    - namespace: monitoring
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
+  roles:
+    - name: read-only
+      description: "Read-only access to the blueprint project"
+      policies:
+        - p, proj:blueprint:read-only, applications, get, blueprint/*, allow
+      groups:
+        - platform-team
+  syncWindows:
+    - kind: allow
+      schedule: "* * * * *"
+      duration: 1h
+      applications:
+        - blueprint-*
+      namespaces:
+        - blueprint-*
+      clusters:
+        - https://kubernetes.default.svc
+  orphanedResources:
+    warn: false

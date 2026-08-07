@@ -1,0 +1,242 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 4
+        max_concurrent_streams: 100
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 5242880
+
+  prometheus:
+    config:
+      global:
+        scrape_interval: 15s
+        evaluation_interval: 15s
+      scrape_configs:
+        - job_name: otel-collector
+          static_configs:
+            - targets: ["0.0.0.0:8888"]
+        - job_name: blueprint-app
+          kubernetes_sd_configs:
+            - role: endpoints
+              namespaces:
+                names:
+                  - blueprint-production
+                  - blueprint-staging
+                  - blueprint-dev
+              selectors:
+                - role: endpoints
+                  label: app.kubernetes.io/name=blueprint-app
+          relabel_configs:
+            - source_labels: [__meta_kubernetes_endpoint_port_name]
+              regex: metrics
+              action: keep
+
+  filelog:
+    include:
+      - /var/log/pods/*_blueprint-*_*/**/*.log
+    exclude:
+      - /var/log/pods/*_blueprint-*_*/**/*_kubelet_*.log
+    operators:
+      - type: json_parser
+        id: json-parser
+        timestamp:
+          parse_from: attributes.time
+          layout: RFC3339Nano
+        severity:
+          parse_from: attributes.level
+          mapping:
+            error: ["error", "fatal", "panic"]
+            warn: ["warn", "warning"]
+            info: ["info", "debug"]
+    multiline:
+      line_start_pattern: '^\d{4}-\d{2}-\d{2}'
+
+processors:
+  batch:
+    send_batch_size: 8192
+    timeout: 200ms
+    send_batch_max_size: 16384
+
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 1024
+    spike_limit_mib: 256
+
+  k8sattributes:
+    extract:
+      metadata:
+        - k8s.pod.name
+        - k8s.namespace.name
+        - k8s.deployment.name
+        - k8s.node.name
+        - k8s.pod.uid
+        - k8s.container.name
+      labels:
+        - label: app.kubernetes.io/name
+        - label: app.kubernetes.io/version
+        - label: app.kubernetes.io/component
+        - label: app.kubernetes.io/part-of
+        - label: environment
+    pod_association:
+      - sources:
+          - from: resource_attribute
+            name: k8s.pod.ip
+      - sources:
+          - from: resource_attribute
+            name: k8s.pod.uid
+      - sources:
+          - from: connection
+
+  resource:
+    attributes:
+      - key: service.namespace
+        value: blueprint
+        action: upsert
+      - key: deployment.environment
+        value: production
+        action: upsert
+
+  attributes:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+      - key: db.statement
+        action: hash
+      - key: http.request.header.cookie
+        action: delete
+
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 100000
+    expected_new_traces_per_sec: 1000
+    policies:
+      - name: probabilistic-sampling
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 20
+      - name: latency-policy
+        type: latency
+        latency:
+          threshold_ms: 1000
+      - name: status-code-policy
+        type: status_code
+        status_code:
+          status_codes:
+            - ERROR
+      - name: error-policy
+        type: string_attribute
+        string_attribute:
+          key: error.type
+          values:
+            - "timeout"
+            - "connection_refused"
+            - "internal_error"
+      - name: composite-policy
+        type: composite
+        composite:
+          max_total_spans_per_second: 5000
+          policy_order:
+            - latency-policy
+            - status-code-policy
+            - error-policy
+            - probabilistic-sampling
+          rate_allocation:
+            - policy: latency-policy
+              percent: 40
+            - policy: status-code-policy
+              percent: 30
+            - policy: error-policy
+              percent: 20
+            - policy: probabilistic-sampling
+              percent: 10
+
+connectors:
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]
+      unit: ms
+    dimensions:
+      - name: http.method
+      - name: http.status_code
+      - name: http.route
+      - name: service.name
+      - name: environment
+    dimensions_cache_size: 10000
+    aggregation_temporality: cumulative
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    namespace: otel
+    const_labels:
+      environment: production
+    send_timestamps: true
+    metric_expiration: 5m
+    enable_open_metrics: true
+
+  # Uncomment and configure for long-term storage:
+  # prometheusremotewrite:
+  #   endpoint: http://thanos-receive.monitoring.svc:19291/api/v1/receive
+  #   resource_to_telemetry_conversion:
+  #     enabled: true
+
+  jaeger:
+    endpoint: jaeger-collector.monitoring.svc:14250
+    tls:
+      insecure: true
+    timeout: 10s
+
+  loki:
+    endpoint: http://loki.monitoring.svc:3100/loki/api/v1/push
+    labels:
+      attributes:
+        service.name: service
+        environment: environment
+      resource:
+        k8s.namespace.name: namespace
+        k8s.pod.name: pod
+        k8s.deployment.name: deployment
+        k8s.node.name: node
+
+  otlphttp/traces:
+    endpoint: http://tempo.monitoring.svc:4318
+    tls:
+      insecure: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+  zpages:
+    endpoint: 0.0.0.0:55679
+
+service:
+  extensions: [health_check, pprof, zpages]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, k8sattributes, resource, attributes, tail_sampling, batch]
+      exporters: [jaeger, otlphttp/traces]
+    traces/metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [spanmetrics]
+    metrics:
+      receivers: [otlp, prometheus]
+      processors: [memory_limiter, k8sattributes, resource, batch]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp, filelog]
+      processors: [memory_limiter, k8sattributes, resource, batch]
+      exporters: [loki]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      address: 0.0.0.0:8888
+      level: detailed

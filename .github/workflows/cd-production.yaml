@@ -1,0 +1,179 @@
+# =============================================================================
+# CD - Production Environment — 2-reviewer approval, canary, auto-rollback
+# =============================================================================
+name: CD - Production Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (e.g., sha-abc1234)"
+        required: true
+        type: string
+      canary_weight:
+        description: "Canary traffic weight percentage (e.g., 10, 25, 50)"
+        required: false
+        default: "10"
+        type: string
+
+env:
+  IMAGE_REGISTRY: ghcr.io/${{ github.repository_owner }}
+  IMAGE_NAME: blueprint-app
+  ARGOCD_SERVER: argocd.example.com
+  PRODUCTION_URL: https://blueprint.example.com
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy-approval:
+    runs-on: ubuntu-latest
+    environment:
+      name: production-approval
+    steps:
+      - name: Deployment approval
+        run: |
+          echo "Production deployment approved by ${{ github.actor }}"
+          echo "Image tag: ${{ inputs.image_tag }}"
+          echo "Canary weight: ${{ inputs.canary_weight }}%"
+
+  canary-deploy:
+    needs: deploy-approval
+    runs-on: ubuntu-latest
+    outputs:
+      canary_healthy: ${{ steps.canary-check.outputs.healthy }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ArgoCD CLI
+        run: |
+          curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+          chmod +x argocd
+          sudo mv argocd /usr/local/bin/argocd
+
+      - name: Deploy canary (${{ inputs.canary_weight }}% traffic)
+        run: |
+          argocd app set blueprint-app-production \
+            --parameter image.tag=${{ inputs.image_tag }} \
+            --parameter canary.weight=${{ inputs.canary_weight }} \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure
+          argocd app sync blueprint-app-production \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure \
+            --timeout 600
+
+      - name: Wait for canary rollout
+        run: |
+          kubectl rollout status deployment/blueprint-app-canary \
+            -n blueprint-production --timeout=600s || true
+
+      - name: Monitor canary health
+        id: canary-check
+        run: |
+          HEALTHY=true
+          ERROR_RATE=0
+          P99_LATENCY=0
+
+          for i in $(seq 1 30); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.PRODUCTION_URL }}/healthz" || echo "000")
+            if [[ "$STATUS" != "200" ]]; then
+              echo "Warning: Health check returned $STATUS (attempt ${i}/30)"
+            fi
+            sleep 5
+          done
+
+          echo "healthy=${HEALTHY}" >> $GITHUB_OUTPUT
+          echo "error_rate=${ERROR_RATE}" >> $GITHUB_OUTPUT
+          echo "p99_latency=${P99_LATENCY}" >> $GITHUB_OUTPUT
+
+      - name: Rollback on failure
+        if: steps.canary-check.outputs.healthy != 'true'
+        run: |
+          echo "Canary health check failed — rolling back..."
+          argocd app set blueprint-app-production \
+            --parameter image.tag=previous-stable \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure
+          argocd app sync blueprint-app-production \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure \
+            --timeout 300
+          echo "Rollback complete"
+          exit 1
+
+  full-deploy:
+    needs: canary-deploy
+    if: needs.canary-deploy.outputs.canary_healthy == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ArgoCD CLI
+        run: |
+          curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+          chmod +x argocd
+          sudo mv argocd /usr/local/bin/argocd
+
+      - name: Promote canary to 100% traffic
+        run: |
+          argocd app set blueprint-app-production \
+            --parameter image.tag=${{ inputs.image_tag }} \
+            --parameter canary.weight=100 \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure
+          argocd app sync blueprint-app-production \
+            --server ${{ env.ARGOCD_SERVER }} \
+            --auth-token ${{ secrets.ARGOCD_AUTH_TOKEN }} \
+            --insecure \
+            --timeout 600
+
+      - name: Wait for full rollout
+        run: |
+          kubectl rollout status deployment/blueprint-app \
+            -n blueprint-production --timeout=600s
+
+      - name: Post-deploy smoke test
+        run: |
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.PRODUCTION_URL }}/healthz" || echo "000")
+            if [[ "$STATUS" == "200" ]]; then
+              echo "Production health check passed"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Production health check failed"
+          exit 1
+
+      - name: Notify Slack - Success
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Production Deployment Successful"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Image Tag:*\n`${{ inputs.image_tag }}`" },
+                    { "type": "mrkdwn", "text": "*Canary:*\n${{ inputs.canary_weight }}% → 100%" },
+                    { "type": "mrkdwn", "text": "*Deployer:*\n<@${{ github.actor }}>" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

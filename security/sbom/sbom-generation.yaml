@@ -1,0 +1,51 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sbom-generation
+  namespace: security
+spec:
+  schedule: "0 4 * * *"  # Daily at 4 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: sbom-generator
+          containers:
+            - name: syft
+              image: anchore/syft:latest
+              args:
+                - ghcr.io/your-org/blueprint-app:latest
+                - -o
+                - spdx-json=/output/sbom.spdx.json
+              volumeMounts:
+                - name: output
+                  mountPath: /output
+              resources:
+                requests:
+                  cpu: 200m
+                  memory: 256Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+            - name: uploader
+              image: curlimages/curl:latest
+              command:
+                - sh
+                - -c
+                - |
+                  # Upload SBOM to storage (S3, GCS, or artifact store)
+                  # curl -X PUT -T /output/sbom.spdx.json https://storage.example.com/sboms/
+                  echo "SBOM generated at $(date)"
+              volumeMounts:
+                - name: output
+                  mountPath: /output
+          restartPolicy: Never
+          volumes:
+            - name: output
+              emptyDir: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sbom-generator
+  namespace: security
