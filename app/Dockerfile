@@ -1,7 +1,7 @@
 # =============================================================================
 # Stage 1: Builder — install dependencies and run checks
 # =============================================================================
-FROM python:3.12-slim AS builder
+FROM python:3.14-slim AS builder
 
 WORKDIR /build
 
@@ -28,7 +28,7 @@ RUN pip install --no-cache-dir --user ruff mypy \
 # =============================================================================
 # Stage 2: Runtime — minimal image with only what's needed
 # =============================================================================
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 # Create non-root user
 RUN groupadd --gid 1000 appuser \
